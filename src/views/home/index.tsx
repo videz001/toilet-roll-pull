@@ -54,412 +54,508 @@ export const HomeView: FC = () => {
 // Keep the name `GameSandbox` and the `FC` type.
 
 const GameSandbox: FC = () => {
-  // No imports allowed — use React via global namespace.
-  const [status, setStatus] = React.useState<"ready" | "playing" | "over">("ready");
+  const [status, setStatus] = React.useState<"ready" | "playing" | "roundWon" | "over">("ready");
   const [score, setScore] = React.useState(0);
-  const [misses, setMisses] = React.useState(0); // lives used (0..5)
+  const [round, setRound] = React.useState(1);
+  const [target, setTarget] = React.useState(12);
+  const [pulled, setPulled] = React.useState(0);
+  const [timeLeftMs, setTimeLeftMs] = React.useState(7000);
+  const [lastOutcome, setLastOutcome] = React.useState<"WIN" | "TIME" | "OVERPULL" | null>(null);
 
-  // Character position in % (0..100)
-  const [playerX, setPlayerX] = React.useState(50);
+  const [rollW, setRollW] = React.useState(142);
+  const [tearSeed, setTearSeed] = React.useState(0);
+  const [tearFalling, setTearFalling] = React.useState(false);
 
-  // Falling item (flask or bomb)
-  const [item, setItem] = React.useState<{ id: number; x: number; y: number; kind: "flask" | "bomb" } | null>(null);
+  const startYRef = React.useRef<number | null>(null);
+  const gestureConsumedRef = React.useRef(false);
+  const tickRef = React.useRef<number | null>(null);
+  const overlayTimerRef = React.useRef<number | null>(null);
+  const cardRef = React.useRef<HTMLDivElement | null>(null);
 
-  // Difficulty
-  const [speed, setSpeed] = React.useState(0.55); // % per tick
-  const [tickMs, setTickMs] = React.useState(18); // interval ms
+  const FROG_IMG = "https://i.ibb.co/YBWZ63hn/toilet-fwog.png";
+  const ROLL_FIXED_IMG = "https://i.ibb.co/kgXLNNbq/main.png";
+  const ROLL_EXT_IMG = "https://i.ibb.co/dsvcpfSg/roll.png";
 
-  // Visual feedback
-  const [toast, setToast] = React.useState<{ id: number; text: string; kind: "good" | "bad" } | null>(null);
-  const [shake, setShake] = React.useState(false);
+  const ROLL_SCALE = 0.5; // ✅ shrink both roll images by 50%
 
-  const idRef = React.useRef(1);
-  const loopRef = React.useRef<number | null>(null);
-  const lastSpeedBumpAtRef = React.useRef(0);
-  const toastTimerRef = React.useRef<number | null>(null);
+  const clamp = (n: number, min: number, max: number) => Math.max(min, Math.min(max, n));
 
-  const clamp = (n: number, a: number, b: number) => Math.max(a, Math.min(b, n));
+  const newTarget = (r: number) => {
+    const min = 8;
+    const max = 24;
+    const bias = clamp(Math.floor((r - 1) * 0.7), 0, 8);
+    const t = min + Math.floor(Math.random() * (max - min + 1));
+    return clamp(t + bias, min, max + 8);
+  };
 
-  const stopLoop = React.useCallback(() => {
-    if (loopRef.current != null) {
-      window.clearInterval(loopRef.current);
-      loopRef.current = null;
+  const roundTimeMs = (r: number) => {
+    const base = 7600;
+    const dec = Math.floor((r - 1) * 300);
+    return clamp(base - dec, 4200, 7600);
+  };
+
+  const clearOverlayTimers = () => {
+    if (overlayTimerRef.current) {
+      window.clearTimeout(overlayTimerRef.current);
+      overlayTimerRef.current = null;
     }
-  }, []);
+  };
 
-  const showToast = React.useCallback((text: string, kind: "good" | "bad") => {
-    const id = idRef.current++;
-    setToast({ id, text, kind });
-    if (toastTimerRef.current != null) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 650);
-  }, []);
-
-  const spawnItem = React.useCallback(() => {
-    const x = 10 + Math.random() * 80; // keep within safe margins
-    const r = Math.random();
-    const kind: "flask" | "bomb" = r < 0.75 ? "flask" : "bomb"; // 75% flasks, 25% bombs
-    setItem({ id: idRef.current++, x, y: -12, kind });
-  }, []);
-
-  const reset = React.useCallback(() => {
-    stopLoop();
-    if (toastTimerRef.current != null) {
-      window.clearTimeout(toastTimerRef.current);
-      toastTimerRef.current = null;
+  const stopTick = () => {
+    if (tickRef.current) {
+      window.clearInterval(tickRef.current);
+      tickRef.current = null;
     }
+  };
+
+  // Tune roll width for iPhone 14 Pro Max (430px CSS width) + clamp to card width
+  React.useEffect(() => {
+    const compute = () => {
+      const vw = typeof window !== "undefined" ? window.innerWidth : 390;
+      const isIphone14ProMaxLike = vw >= 420 && vw <= 450;
+      const base = isIphone14ProMaxLike ? 158 : vw >= 390 ? 148 : 136;
+
+      const cardW = cardRef.current?.clientWidth ?? 360;
+      const maxAllowed = Math.floor(cardW * 0.46);
+      const tuned = clamp(base, 120, clamp(maxAllowed, 132, 186));
+      setRollW(tuned);
+    };
+
+    compute();
+    window.addEventListener("resize", compute);
+    return () => window.removeEventListener("resize", compute);
+  }, []);
+
+  const hardReset = React.useCallback(() => {
+    stopTick();
+    clearOverlayTimers();
+    setTearFalling(false);
+    setTearSeed(0);
+
     setStatus("ready");
     setScore(0);
-    setMisses(0);
-    setPlayerX(50);
-    setItem(null);
-    setSpeed(0.55);
-    setTickMs(18);
-    setToast(null);
-    setShake(false);
-    idRef.current = 1;
-    lastSpeedBumpAtRef.current = 0;
-  }, [stopLoop]);
+    setRound(1);
+    const t = newTarget(1);
+    setTarget(t);
+    setPulled(0);
+    setTimeLeftMs(roundTimeMs(1));
+    setLastOutcome(null);
+  }, []);
 
-  const start = React.useCallback(() => {
-    stopLoop();
-    if (toastTimerRef.current != null) {
-      window.clearTimeout(toastTimerRef.current);
-      toastTimerRef.current = null;
-    }
-    setStatus("playing");
+  const begin = React.useCallback(() => {
+    stopTick();
+    clearOverlayTimers();
+    setTearFalling(false);
+    setTearSeed(0);
+
+    const r = 1;
+    const t = newTarget(r);
+    setRound(r);
     setScore(0);
-    setMisses(0);
-    setPlayerX(50);
-    setItem(null);
-    setSpeed(0.55);
-    setTickMs(18);
-    setToast(null);
-    setShake(false);
-    idRef.current = 1;
-    lastSpeedBumpAtRef.current = 0;
-    spawnItem();
-  }, [spawnItem, stopLoop]);
+    setTarget(t);
+    setPulled(0);
+    setLastOutcome(null);
 
-  // Move player based on pointer X within the card
-  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (status !== "playing") return;
-    const rect = (e.currentTarget as HTMLDivElement).getBoundingClientRect();
-    const xPx = e.clientX - rect.left;
-    const pct = (xPx / rect.width) * 100;
-    setPlayerX(clamp(pct, 6, 94));
-  };
+    setStatus("playing");
+    setTimeLeftMs(roundTimeMs(r));
+  }, []);
 
-  // Click/tap anywhere to jump the player there
-  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (status === "ready") {
-      start();
+  const nextRound = React.useCallback(() => {
+    stopTick();
+    clearOverlayTimers();
+    setTearFalling(false);
+    setTearSeed(0);
+
+    const r = round + 1;
+    const t = newTarget(r);
+    setRound(r);
+    setTarget(t);
+    setPulled(0);
+    setLastOutcome(null);
+
+    setStatus("playing");
+    setTimeLeftMs(roundTimeMs(r));
+  }, [round]);
+
+  const gameOver = React.useCallback((reason: "TIME" | "OVERPULL") => {
+    setStatus("over");
+    setLastOutcome(reason);
+  }, []);
+
+  const winRound = React.useCallback(() => {
+    setStatus("roundWon");
+    setLastOutcome("WIN");
+    setScore((s) => s + 1);
+  }, []);
+
+  React.useEffect(() => {
+    if (status !== "playing") {
+      stopTick();
       return;
     }
+
+    const startedAt = Date.now();
+    const initial = timeLeftMs;
+
+    tickRef.current = window.setInterval(() => {
+      const elapsed = Date.now() - startedAt;
+      const left = Math.max(0, initial - elapsed);
+      setTimeLeftMs(left);
+      if (left <= 0) {
+        stopTick();
+        gameOver("TIME");
+      }
+    }, 50);
+
+    return () => stopTick();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [status]);
+
+  // Tiny tear animation on OVERPULL
+  React.useEffect(() => {
+    if (status !== "over" || lastOutcome !== "OVERPULL") return;
+
+    clearOverlayTimers();
+    const seed = Date.now();
+    setTearSeed(seed);
+    setTearFalling(false);
+
+    overlayTimerRef.current = window.setTimeout(() => {
+      setTearFalling(true);
+      overlayTimerRef.current = window.setTimeout(() => {
+        setTearSeed(0);
+        setTearFalling(false);
+        overlayTimerRef.current = null;
+      }, 520);
+    }, 30);
+
+    return () => clearOverlayTimers();
+  }, [status, lastOutcome]);
+
+  const pullOnce = React.useCallback(() => {
     if (status !== "playing") return;
-    handlePointerMove(e);
+
+    setPulled((p) => {
+      const next = p + 1;
+
+      if (next === target) {
+        winRound();
+      } else if (next > target) {
+        gameOver("OVERPULL");
+      }
+
+      return next;
+    });
+  }, [status, target, winRound, gameOver]);
+
+  const onPointerDown = (e: any) => {
+    if (status !== "playing") return;
+    gestureConsumedRef.current = false;
+    const y = typeof e?.clientY === "number" ? e.clientY : (e?.touches?.[0]?.clientY ?? null);
+    startYRef.current = typeof y === "number" ? y : null;
   };
 
-  // Game loop
-  React.useEffect(() => {
+  const onPointerMove = (e: any) => {
     if (status !== "playing") return;
+    if (gestureConsumedRef.current) return;
+    const y = typeof e?.clientY === "number" ? e.clientY : (e?.touches?.[0]?.clientY ?? null);
+    const startY = startYRef.current;
+    if (typeof y !== "number" || typeof startY !== "number") return;
 
-    stopLoop();
-    loopRef.current = window.setInterval(() => {
-      setItem((it) => {
-        if (!it) return it;
+    const dy = y - startY;
+    if (dy > 28) {
+      gestureConsumedRef.current = true;
+      pullOnce();
+      startYRef.current = y;
+      gestureConsumedRef.current = false;
+    }
+  };
 
-        const nextY = it.y + speed;
+  const onPointerUp = () => {
+    startYRef.current = null;
+    gestureConsumedRef.current = false;
+  };
 
-        // Collision near "ground"
-        const catchLineY = 82; // % from top
-        const missLineY = 92;
+  const timeBarPct = (() => {
+    const total = roundTimeMs(round);
+    return clamp((timeLeftMs / total) * 100, 0, 100);
+  })();
 
-        // When item reaches catch zone, decide interaction once (between 80-92)
-        if (nextY >= catchLineY && nextY < missLineY) {
-          const hitRadius = 10; // % width radius
-          const dx = Math.abs(it.x - playerX);
+  // FRAME: cap paper stack so it never escapes the phone card
+  const FRAME_H = 320;
+  const SHEET_OVERLAP = 14; // ✅ tightened a bit to look better at 50% scale
+  const SHEET_H_EST = 34;
+  const maxVisibleByFrame = clamp(Math.floor((FRAME_H - 110) / Math.max(6, SHEET_H_EST - SHEET_OVERLAP)), 3, 14);
 
-          if (dx <= hitRadius) {
-            if (it.kind === "flask") {
-              // Caught flask => +10
-              setScore((s) => s + 10);
-              showToast("+10", "good");
-              setSpeed((sp) => clamp(sp + 0.035, 0.55, 3.25));
-            } else {
-              // Caught bomb => lose 1 life
-              setMisses((m) => {
-                const nm = m + 1;
-                showToast("BOOM! -1 ❤️", "bad");
-                setShake(true);
-                window.setTimeout(() => setShake(false), 180);
-                if (nm >= 5) {
-                  setStatus("over");
-                  stopLoop();
-                }
-                return nm;
-              });
-              setSpeed((sp) => clamp(sp + 0.02, 0.55, 3.25));
-            }
-            // Spawn next
-            return {
-              id: idRef.current++,
-              x: 10 + Math.random() * 80,
-              y: -12,
-              kind: Math.random() < 0.75 ? "flask" : "bomb",
-            };
-          }
-        }
+  const visibleSheets = Math.min(pulled, maxVisibleByFrame);
+  const overflowSheets = Math.max(0, pulled - visibleSheets);
 
-        // Fell past miss line
-        if (nextY >= missLineY) {
-          if (it.kind === "flask") {
-            // Missed flask => lose 1 life
-            setMisses((m) => {
-              const nm = m + 1;
-              showToast("Miss! -1 ❤️", "bad");
-              setShake(true);
-              window.setTimeout(() => setShake(false), 180);
-              if (nm >= 5) {
-                setStatus("over");
-                stopLoop();
-              }
-              return nm;
-            });
-            setSpeed((sp) => clamp(sp + 0.02, 0.55, 3.25));
-          } else {
-            // Bomb missed => good (no penalty), but keep speed ramp pressure
-            showToast("Nice dodge 😮‍💨", "good");
-            setSpeed((sp) => clamp(sp + 0.015, 0.55, 3.25));
-          }
-
-          // Spawn next
-          return {
-            id: idRef.current++,
-            x: 10 + Math.random() * 80,
-            y: -12,
-            kind: Math.random() < 0.75 ? "flask" : "bomb",
-          };
-        }
-
-        return { ...it, y: nextY };
-      });
-
-      // Gentle time-based speed bump every ~3 seconds while playing
-      const now = Date.now();
-      if (lastSpeedBumpAtRef.current === 0) lastSpeedBumpAtRef.current = now;
-      if (now - lastSpeedBumpAtRef.current >= 3000) {
-        lastSpeedBumpAtRef.current = now;
-        setSpeed((sp) => clamp(sp + 0.03, 0.55, 3.25));
-      }
-    }, tickMs);
-
-    return () => stopLoop();
-  }, [playerX, speed, status, stopLoop, tickMs, showToast]);
-
-  // Spawn if missing for any reason
-  React.useEffect(() => {
-    if (status !== "playing") return;
-    if (!item) spawnItem();
-  }, [item, spawnItem, status]);
-
-  // Cleanup
-  React.useEffect(() => {
-    return () => {
-      stopLoop();
-      if (toastTimerRef.current != null) window.clearTimeout(toastTimerRef.current);
-    };
-  }, [stopLoop]);
-
-  const livesLeft = 5 - misses;
-
-  const badge = (label: string, value: React.ReactNode) => (
-    <div className="rounded-2xl border border-white/10 bg-white/5 px-3 py-2 backdrop-blur">
-      <div className="text-[10px] uppercase tracking-wider text-white/55">{label}</div>
-      <div className="text-lg font-extrabold text-white leading-tight">{value}</div>
-    </div>
+  const startBtn = (
+    <button
+      type="button"
+      onClick={begin}
+      className="w-full rounded-2xl border border-emerald-200/20 bg-emerald-300/10 px-5 py-3 text-sm font-extrabold text-white shadow-lg active:scale-[0.99] transition-transform"
+    >
+      Start
+    </button>
   );
 
+  const showTopResetOverlay = status === "roundWon" || status === "over";
+  const showWinOverlay = status === "ready";
+  const showEndOverlay = status === "roundWon" || status === "over";
+
+  const sagRatio = clamp(pulled / Math.max(1, target), 0, 1.35);
+  const sagPx = Math.round(2 + sagRatio * 10);
+  const sagRot = (sagRatio * 1.6).toFixed(2);
+  const sagSkew = (-sagRatio * 1.0).toFixed(2);
+
+  const endBg = status === "roundWon" ? "bg-emerald-950" : "bg-rose-950";
+  const endCardBg = status === "roundWon" ? "bg-emerald-900 border-emerald-300/20" : "bg-rose-900 border-rose-300/20";
+  const endSub =
+    status === "roundWon"
+      ? `Perfect pull! You matched ${target}.`
+      : lastOutcome === "OVERPULL"
+      ? "You pulled too many sheets."
+      : "Time ran out.";
+
+  const rollWidthPx = rollW * ROLL_SCALE;
+
   return (
-    <div className="w-full flex justify-center">
-      <div className="w-full max-w-[420px]">
-        <div className="relative mx-auto aspect-[9/16] w-full overflow-hidden rounded-3xl border border-white/10 bg-emerald-900 shadow-[0_20px_80px_rgba(0,0,0,0.55)]">
-          {/* Playfield */}
-          <div
-            className={[
-              "relative z-10 h-full w-full p-4 select-none touch-none",
-              shake ? "animate-[shake_0.18s_ease-in-out_1]" : "",
-            ].join(" ")}
-            onPointerDown={handlePointerDown}
-            onPointerMove={handlePointerMove}
-          >
-            {/* Header */}
-            <div className="flex items-start justify-between gap-2">
-              <div>
-                <div className="text-xs font-semibold uppercase tracking-[0.18em] text-white/55">Mad Catch</div>
-                <div className="text-xl font-extrabold text-white leading-tight">Catch the Flasks 🧪</div>
-                <div className="mt-1 text-[12px] text-white/65">
-                  Catch flasks 🧪(+10). Avoid bombs 💣. </div>
-                  <div className="mt-1 text-[12px] text-white/65">Miss 5 🧪= Game Over.</div>
-              </div>
+    <div className="w-full flex items-center justify-center py-6">
+      <div className="w-full max-w-[380px]">
+        <div
+          ref={cardRef}
+          className="relative mx-auto aspect-[9/16] w-full overflow-hidden rounded-[28px] border border-white/10 bg-gradient-to-b from-emerald-950 via-emerald-900 to-emerald-950 shadow-2xl"
+        >
+          {/* subtle pattern */}
+          <div className="pointer-events-none absolute inset-0 opacity-25">
+            <div className="absolute -top-24 -left-24 h-56 w-56 rounded-full bg-white/10 blur-2xl" />
+            <div className="absolute -bottom-24 -right-24 h-56 w-56 rounded-full bg-white/10 blur-2xl" />
+          </div>
 
-              <button
-                type="button"
-                onClick={reset}
-                className="rounded-2xl border border-white/15 bg-white/5 px-3 py-2 text-[12px] font-bold text-white/90 backdrop-blur active:scale-[0.99] transition-transform"
-              >
-                Restart
-              </button>
-            </div>
-
-            {/* HUD */}
-            <div className="mt-3 flex items-center justify-between gap-2">
-              {badge("Score", score)}
-              {badge("Lives", <span>{Array.from({ length: clamp(livesLeft, 0, 5) }).map(() => "❤️")}</span>)}
-              {badge("Speed", <span className="text-base font-extrabold">{speed.toFixed(2)}x</span>)}
-            </div>
-
-            {/* Instruction overlay */}
-            {status === "ready" && (
-              <div className="absolute inset-x-4 top-[28%] rounded-3xl border border-white/10 bg-emerald-900/80 p-5 text-center backdrop-blur">
-                <div className="text-2xl font-extrabold text-white">Tap to Start</div>
-                <div className="mt-2 text-sm text-white/70">
-                  Catch flasks for <span className="font-bold text-white">+10</span>.
-                  Avoid bombs (catching one costs <span className="font-bold text-white">1 life</span>).
-                  You have <span className="font-bold text-white">5 lives</span>.
-                </div>
-                
-                <div
-  className="mt-4 inline-flex items-center gap-2 rounded-2xl bg-emerald-900/80 px-4 py-3 text-sm font-extrabold text-white border border-white/80 shadow-[0_0_0_1px_rgba(255,255,255,0.6),0_6px_20px_rgba(0,0,0,0.35)]"
->
-  Start Game <span className="text-lg">▶</span>
-</div>
-
-
-                
-              </div>
-            )}
-
-            {/* Game Over overlay */}
-            {status === "over" && (
-              <div className="absolute inset-x-4 top-[22%] rounded-3xl border border-white/10 bg-emerald-900/85 p-5 text-center backdrop-blur">
-                <div className="text-3xl font-extrabold text-white">GAME OVER 💥</div>
-                <div className="mt-2 text-sm text-white/70">
-                  Final Score: <span className="font-extrabold text-white">{score}</span>
-                </div>
-                <div className="mt-4 grid grid-cols-2 gap-2">
-                  <button
-  type="button"
-  onClick={start}
-  className="rounded-2xl border border-white/15 bg-white/5 px-4 py-3 text-sm font-extrabold text-white/90 backdrop-blur active:scale-[0.99] transition-transform"
->
-  Play Again
-</button>
-
-<button
-  type="button"
-  onClick={reset}
-  className="rounded-2xl border border-white/15 bg-white/5 px-4 py-3 text-sm font-bold text-white/90 backdrop-blur active:scale-[0.99] transition-transform"
->
-  Reset
-</button>
-                </div>
-                <div className="mt-3 text-[12px] text-white/55">Tip: Don’t chase bombs 😄</div>
-              </div>
-            )}
-
-            {/* Falling item */}
-            {status === "playing" && item && (
-              <div
-                className="absolute"
-                style={{
-                  left: `${item.x}%`,
-                  top: `${item.y}%`,
-                  transform: "translate(-50%, 0)",
-                }}
-              >
-                <div className="relative">
-                  <div
-                    className={[
-                      "absolute -inset-4 rounded-full blur-xl",
-                      item.kind === "flask" ? "bg-emerald-300/10" : "bg-rose-300/10",
-                    ].join(" ")}
-                  />
-                  <img
-                    src={item.kind === "flask" ? "https://madcatch.xyz/lab.png" : "https://madcatch.xyz/bomb1.png"}
-                    alt={item.kind === "flask" ? "Falling flask" : "Falling bomb"}
-                    className={[
-                      "h-14 w-14 drop-shadow-[0_10px_18px_rgba(0,0,0,0.35)]",
-                      item.kind === "bomb" ? "animate-[wiggle_0.55s_ease-in-out_infinite]" : "",
-                    ].join(" ")}
-                    draggable={false}
-                  />
-                </div>
-              </div>
-            )}
-
-            {/* Player (scientist) */}
-            <div className="absolute bottom-[8%]" style={{ left: `${playerX}%`, transform: "translate(-50%, 0)" }}>
-              <div className="relative">
-                <div className="absolute -inset-5 rounded-full bg-white/10 blur-2xl" />
-                <img
-                  src="https://madcatch.xyz/ms.png"
-                  alt="Scientist"
-                  className="relative h-20 w-20 drop-shadow-[0_14px_22px_rgba(0,0,0,0.45)]"
-                  draggable={false}
-                />
-              </div>
-            </div>
-
-            {/* Catch zone hint */}
-            <div className="pointer-events-none absolute inset-x-4 bottom-[18%]">
-              <div className="h-[2px] w-full bg-gradient-to-r from-transparent via-white/25 to-transparent" />
-              <div className="mt-2 flex items-center justify-between text-[11px] text-white/45">
-                <span>Catch line</span>
-                <span>Miss line below</span>
-              </div>
-            </div>
-
-            {/* Toast */}
-            {toast && status === "playing" && (
-              <div key={toast.id} className="pointer-events-none absolute left-1/2 top-[44%] -translate-x-1/2">
-                <div
-                  className={[
-                    "rounded-2xl border px-4 py-2 text-sm font-extrabold backdrop-blur",
-                    toast.kind === "good"
-                      ? "border-emerald-300/30 bg-emerald-300/10 text-white"
-                      : "border-rose-300/30 bg-rose-300/10 text-white",
-                  ].join(" ")}
+          {/* TOP OVERLAY RESET */}
+          {showTopResetOverlay && (
+            <div className="absolute left-0 right-0 top-3 z-30 flex justify-center px-4">
+              <div className="rounded-2xl border border-white/15 bg-black/30 px-3 py-2 backdrop-blur">
+                <button
+                  type="button"
+                  onClick={hardReset}
+                  className="rounded-2xl border border-white/15 bg-white/10 px-5 py-2.5 text-sm font-extrabold text-white shadow-lg backdrop-blur active:scale-[0.99] transition-transform"
                 >
-                  {toast.text}
+                  Reset
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* header */}
+          <div className="relative z-10 p-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <div className="text-lg font-black text-white leading-tight">Toilet Roll Pull</div>
+                <div className="mt-1 text-xs text-white/70">
+                  {status === "ready"
+                    ? "Pull exact number of sheets to WIN, press Start to play."
+                    : status === "playing"
+                    ? "Pull fast — but don’t over-pull!"
+                    : status === "roundWon"
+                    ? "Round cleared!"
+                    : "Game over."}
                 </div>
               </div>
-            )}
 
-            {/* Footer hint */}
-            <div className="absolute inset-x-4 bottom-4">
-              <div className="rounded-2xl border border-white/10 bg-emerald-900/60 px-4 py-3 text-[12px] text-white/70 backdrop-blur">
-                <div className="flex items-center justify-between">
-                  <span>{status === "playing" ? "Move: drag or tap" : "Tap anywhere to start"}</span>
-                  <span className="font-semibold text-white/85">Flask +10 · Bomb -1 ❤️</span>
+              <div className="rounded-2xl border border-white/10 bg-white/5 px-3 py-2 text-right backdrop-blur">
+                <div className="text-[10px] font-semibold text-white/60">SCORE</div>
+                <div className="text-xl font-black text-white">{score}</div>
+                <div className="mt-1 text-[10px] font-semibold text-white/60">ROUND {round}</div>
+              </div>
+            </div>
+
+            {/* time bar */}
+            <div className="mt-3">
+              <div className="flex items-center justify-between text-[11px] font-semibold text-white/70">
+                <span>
+                  Target: <span className="text-white font-black">{target}</span>
+                </span>
+                <span>
+                  Pulled: <span className="text-white font-black">{pulled}</span>
+                </span>
+              </div>
+              <div className="mt-2 h-3 w-full overflow-hidden rounded-full border border-white/10 bg-black/20">
+                <div className="h-full rounded-full bg-white/70 transition-[width] duration-75" style={{ width: `${timeBarPct}%` }} />
+              </div>
+            </div>
+          </div>
+
+          {/* main play area */}
+          <div className="relative z-10 flex h-[calc(100%-140px)] flex-col items-center justify-between px-4 pb-4">
+            <div className="w-full flex-1 mt-3">
+              <div className="h-full w-full rounded-[26px] border border-white/10 bg-white/5 backdrop-blur p-4 flex flex-col items-center justify-start">
+                <div className="text-xs font-semibold text-white/70">Swipe down / tap the roll</div>
+
+                {/* GAMEPLAY FRAME */}
+                <div
+                  className="relative mt-3 w-full max-w-[290px] rounded-[22px] border border-white/10 bg-black/10 p-3 overflow-hidden"
+                  style={{ height: FRAME_H }}
+                  onClick={pullOnce}
+                  onPointerDown={onPointerDown}
+                  onPointerMove={onPointerMove}
+                  onPointerUp={onPointerUp}
+                  onPointerCancel={onPointerUp}
+                >
+                  <div className="relative flex h-full flex-col items-center justify-start" style={{ touchAction: "none" }}>
+                    <div className="relative">
+                      <img
+                        src={ROLL_FIXED_IMG}
+                        alt="Toilet paper roll"
+                        className={[
+                          "select-none",
+                          status === "playing" ? "drop-shadow-[0_10px_18px_rgba(0,0,0,0.35)]" : "opacity-90",
+                        ].join(" ")}
+                        style={{ width: rollWidthPx, height: "auto" }}
+                        draggable={false}
+                      />
+                      {status === "playing" && (
+                        <div className="pointer-events-none absolute -right-2 -top-2 rounded-full border border-white/15 bg-white/10 px-2 py-1 text-[10px] font-black text-white/90 backdrop-blur">
+                          ↓
+                        </div>
+                      )}
+
+                      {tearSeed !== 0 && (
+                        <div
+                          key={tearSeed}
+                          className={[
+                            "pointer-events-none absolute left-1/2 top-[46px] -translate-x-1/2",
+                            "transition-all duration-500 ease-out",
+                            tearFalling ? "opacity-0 translate-y-10 rotate-12" : "opacity-100 translate-y-0 rotate-0",
+                          ].join(" ")}
+                        >
+                          <div className="rounded-xl border border-white/15 bg-white/10 px-2 py-1 text-[10px] font-black text-white/90 backdrop-blur shadow-lg">
+                            tear!
+                          </div>
+                          <div className="mx-auto mt-1 h-2 w-2 rounded-sm bg-white/70 rotate-12 shadow" />
+                        </div>
+                      )}
+                    </div>
+
+                    <div
+                      className="relative mt-1 w-full flex-1 overflow-hidden"
+                      style={{
+                        maskImage: "linear-gradient(to bottom, black 85%, transparent 100%)",
+                        WebkitMaskImage: "linear-gradient(to bottom, black 85%, transparent 100%)",
+                      }}
+                    >
+                      <div
+                        className="absolute left-0 right-0 top-0 flex flex-col items-center origin-top transition-transform duration-200"
+                        style={{ transform: `translateY(${sagPx}px) rotate(${sagRot}deg) skewX(${sagSkew}deg)` }}
+                      >
+                        {pulled === 0 ? (
+                          <div className="mt-3 text-xs font-semibold text-white/55">No sheets yet</div>
+                        ) : (
+                          <>
+                            {Array.from({ length: visibleSheets }).map((_, i) => (
+                              <img
+                                key={`sheet-${i}`}
+                                src={ROLL_EXT_IMG}
+                                alt="Toilet paper extension"
+                                className="select-none -mt-[10px] drop-shadow-[0_8px_14px_rgba(0,0,0,0.35)]"
+                                style={{
+                                  width: rollWidthPx,
+                                  height: "auto",
+                                  transform: `translateX(${Math.sin((i + 1) * 0.9) * (0.6 + sagRatio * 0.9)}px)`,
+                                }}
+                                draggable={false}
+                              />
+                            ))}
+                            {overflowSheets > 0 && (
+                              <div className="mt-2 rounded-full border border-white/10 bg-white/10 px-3 py-1 text-[11px] font-black text-white/90 backdrop-blur">
+                                +{overflowSheets} more
+                              </div>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="pointer-events-none absolute bottom-0 left-0 right-0 h-16 bg-gradient-to-t from-emerald-950/70 to-transparent" />
+                  </div>
+
+                  {/* START OVERLAY */}
+                  {showWinOverlay && (
+                    <div className="absolute inset-0 z-20 flex items-center justify-center rounded-[22px] bg-emerald-950">
+                      <div className="mx-5 w-full max-w-[260px] rounded-3xl border border-emerald-300/20 bg-emerald-900 px-4 py-4 text-center shadow-2xl">
+                        <div className="flex items-center justify-center gap-3">
+                          <div className="h-12 w-12 overflow-hidden rounded-2xl border border-emerald-200/20 bg-emerald-800">
+                            <img src={FROG_IMG} alt="Main character" className="h-full w-full object-cover" draggable={false} />
+                          </div>
+                          <div className="text-left">
+                            <div className="text-[11px] font-semibold text-emerald-100/80">WIN CONDITION</div>
+                            <div className="text-base font-black text-white leading-tight">Pull exactly {target} sheets</div>
+                          </div>
+                        </div>
+
+                        <div className="mt-3 text-xs font-semibold text-emerald-100/80">
+                          Tap / swipe down the roll fast. Over-pull = instant GAMEOVER.
+                        </div>
+
+                        <div className="mt-4">{startBtn}</div>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* END OVERLAY (WIN / GAMEOVER) with frog icon */}
+                  {showEndOverlay && (
+                    <div className={["absolute inset-0 z-20 flex items-center justify-center rounded-[22px]", endBg].join(" ")}>
+                      <div className={["mx-5 w-full max-w-[270px] rounded-3xl border px-4 py-4 text-center shadow-2xl", endCardBg].join(" ")}>
+                        <div className="flex items-center justify-center gap-3">
+                          <div className="h-10 w-10 overflow-hidden rounded-2xl border border-white/15 bg-white/10">
+                            <img src={FROG_IMG} alt="Main character" className="h-full w-full object-cover" draggable={false} />
+                          </div>
+                          <div className="text-2xl font-black text-white">{status === "roundWon" ? "WIN 💎✋" : "GAMEOVER 🧻✋"}</div>
+                        </div>
+
+                        <div className="mt-2 text-xs font-semibold text-white/80">{endSub}</div>
+
+                        <div className="mt-4 flex items-center justify-center">
+                          {status === "roundWon" ? (
+                            <button
+                              type="button"
+                              onClick={nextRound}
+                              className="rounded-2xl border border-white/15 bg-white/10 px-5 py-3 text-sm font-extrabold text-white shadow-lg active:scale-[0.99] transition-transform"
+                            >
+                              Next Round
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={begin}
+                              className="rounded-2xl border border-white/15 bg-white/10 px-5 py-3 text-sm font-extrabold text-white shadow-lg active:scale-[0.99] transition-transform"
+                            >
+                              Restart
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <div className="mt-3 w-full max-w-[320px] rounded-2xl border border-white/10 bg-white/5 px-3 py-2 text-xs text-white/80">
+                  <span className="font-black text-white">Tip:</span>{" "}
+                  <span className="text-white/80">Tap rapidly for speed, or swipe down repeatedly. Don’t exceed the target.</span>
                 </div>
               </div>
             </div>
 
-            {/* Local keyframes (Tailwind-safe inline) */}
-            <style jsx>{`
-              @keyframes shake {
-                0% { transform: translateX(0); }
-                25% { transform: translateX(-6px); }
-                50% { transform: translateX(6px); }
-                75% { transform: translateX(-4px); }
-                100% { transform: translateX(0); }
-              }
-              @keyframes wiggle {
-                0% { transform: rotate(-6deg); }
-                50% { transform: rotate(6deg); }
-                100% { transform: rotate(-6deg); }
-              }
-            `}</style>
+            <div className="mt-3 text-[10px] font-semibold text-white/50">
+              {status === "playing"
+                ? "Pull exactly the target before the timer hits zero."
+                : status === "ready"
+                ? "Read the win condition overlay, then press Start."
+                : status === "roundWon"
+                ? "WIN overlay shown."
+                : "GAMEOVER overlay shown."}
+            </div>
           </div>
         </div>
       </div>
